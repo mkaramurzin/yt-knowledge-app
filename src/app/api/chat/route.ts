@@ -1,0 +1,207 @@
+import { NextRequest, NextResponse } from 'next/server';
+import { supabase } from '@/lib/supabase';
+import { getIndex } from '@/lib/pinecone';
+import { openai, generateEmbedding } from '@/lib/openai';
+import {
+  SYSTEM_PROMPT,
+  PROMPT_VERSION,
+  parseResponse,
+  validateAndEnrichResponse,
+  AssistantResponse,
+} from '@/lib/prompt';
+
+interface RetrievedChunk {
+  text: string;
+  start_seconds: number;
+  end_seconds: number;
+  start_ts: string;
+  end_ts: string;
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const { video_id, message } = await req.json();
+
+    if (!video_id || !message) {
+      return NextResponse.json({ error: 'Missing video_id or message' }, { status: 400 });
+    }
+
+    // 1. Load chat history
+    const { data: history } = await supabase
+      .from('chat_messages')
+      .select('role, content')
+      .eq('video_id', video_id)
+      .order('created_at', { ascending: true });
+
+    // 2. Embed query and search Pinecone
+    const queryEmbedding = await generateEmbedding(message);
+    const index = getIndex();
+    const results = await index.namespace(video_id).query({
+      vector: queryEmbedding,
+      topK: 5,
+      includeMetadata: true,
+    });
+
+    // 3. HARD RULE: If 0 chunks retrieved, REFUSE
+    if (!results.matches || results.matches.length === 0) {
+      const refusalResponse: AssistantResponse = {
+        answer: 'I cannot answer this question. No relevant content was found in the video transcript.',
+        citations: [],
+      };
+
+      await supabase.from('chat_messages').insert([
+        { video_id, role: 'user', content: message },
+        { video_id, role: 'assistant', content: JSON.stringify(refusalResponse) },
+      ]);
+
+      return NextResponse.json({
+        response: refusalResponse,
+        prompt_version: PROMPT_VERSION,
+      });
+    }
+
+    // 4. Build context from retrieved chunks
+    const retrievedChunks: RetrievedChunk[] = results.matches.map((match) => {
+      const meta = match.metadata as {
+        text: string;
+        start_seconds: number;
+        end_seconds: number;
+        start_ts: string;
+        end_ts: string;
+      };
+      return {
+        text: meta.text,
+        start_seconds: meta.start_seconds,
+        end_seconds: meta.end_seconds,
+        start_ts: meta.start_ts,
+        end_ts: meta.end_ts,
+      };
+    });
+
+    const context = retrievedChunks
+      .map((c, i) => `[CHUNK ${i}] [${c.start_ts} - ${c.end_ts}]:\n${c.text}`)
+      .join('\n\n---\n\n');
+
+    // 5. Build messages array
+    const messages: { role: 'system' | 'user' | 'assistant'; content: string }[] = [
+      { role: 'system', content: SYSTEM_PROMPT },
+    ];
+
+    // Add history (parse stored JSON responses for assistant messages)
+    if (history) {
+      for (const m of history) {
+        if (m.role === 'assistant') {
+          try {
+            const parsed = JSON.parse(m.content) as AssistantResponse;
+            messages.push({ role: 'assistant', content: parsed.answer });
+          } catch {
+            messages.push({ role: 'assistant', content: m.content });
+          }
+        } else {
+          messages.push({ role: 'user', content: m.content });
+        }
+      }
+    }
+
+    // Add current query with context
+    messages.push({
+      role: 'user',
+      content: `TRANSCRIPT EXCERPTS:\n${context}\n\nQUESTION: ${message}`,
+    });
+
+    // 6. Generate response
+    const completion = await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages,
+      temperature: 0.2,
+      max_tokens: 1500,
+      response_format: { type: 'json_object' },
+    });
+
+    const rawOutput = completion.choices[0].message.content || '';
+
+    // 7. Parse and validate response
+    let response: AssistantResponse;
+    try {
+      const parsed = parseResponse(rawOutput);
+      response = validateAndEnrichResponse(parsed, retrievedChunks);
+    } catch (validationError) {
+      console.error('[Chat] Validation failed:', validationError);
+
+      // Force a refusal if validation fails
+      response = {
+        answer: 'I cannot provide a properly cited answer for this question based on the transcript.',
+        citations: [],
+      };
+    }
+
+    // 8. Save messages to database
+    await supabase.from('chat_messages').insert([
+      { video_id, role: 'user', content: message },
+      { video_id, role: 'assistant', content: JSON.stringify(response) },
+    ]);
+
+    return NextResponse.json({
+      response,
+      prompt_version: PROMPT_VERSION,
+    });
+  } catch (error) {
+    console.error('[Chat] Error:', error);
+    const message = error instanceof Error ? error.message : 'Chat failed';
+    return NextResponse.json({ error: message }, { status: 500 });
+  }
+}
+
+// GET - Load chat history
+export async function GET(req: NextRequest) {
+  const videoId = req.nextUrl.searchParams.get('video_id');
+
+  if (!videoId) {
+    return NextResponse.json({ error: 'Missing video_id' }, { status: 400 });
+  }
+
+  const { data, error } = await supabase
+    .from('chat_messages')
+    .select('*')
+    .eq('video_id', videoId)
+    .order('created_at', { ascending: true });
+
+  if (error) {
+    return NextResponse.json({ error: error.message }, { status: 500 });
+  }
+
+  // Parse assistant messages from JSON
+  const messages = data?.map((m) => {
+    if (m.role === 'assistant') {
+      try {
+        const parsed = JSON.parse(m.content) as AssistantResponse;
+        return { ...m, parsed_content: parsed };
+      } catch {
+        return { ...m, parsed_content: { answer: m.content, citations: [] } };
+      }
+    }
+    return m;
+  });
+
+  return NextResponse.json({ messages, prompt_version: PROMPT_VERSION });
+}
+
+// DELETE - Clear chat history
+export async function DELETE(req: NextRequest) {
+  const videoId = req.nextUrl.searchParams.get('video_id');
+
+  if (!videoId) {
+    return NextResponse.json({ error: 'Missing video_id' }, { status: 400 });
+  }
+
+  const { error } = await supabase
+    .from('chat_messages')
+    .delete()
+    .eq('video_id', videoId);
+
+  if (error) {
+    return NextResponse.json({ error: error.message }, { status: 500 });
+  }
+
+  return NextResponse.json({ success: true });
+}

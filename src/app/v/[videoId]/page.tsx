@@ -1,0 +1,237 @@
+'use client';
+
+import { useState, useEffect, useRef } from 'react';
+import Link from 'next/link';
+import { useParams } from 'next/navigation';
+import { Video } from '@/lib/supabase';
+import { Citation } from '@/lib/prompt';
+
+interface ParsedMessage {
+  id: string;
+  video_id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  parsed_content?: {
+    answer: string;
+    citations: Citation[];
+  };
+  created_at: string;
+}
+
+function formatTimestamp(seconds: number): string {
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+export default function VideoPage() {
+  const { videoId } = useParams<{ videoId: string }>();
+  const [video, setVideo] = useState<Video | null>(null);
+  const [messages, setMessages] = useState<ParsedMessage[]>([]);
+  const [input, setInput] = useState('');
+  const [sending, setSending] = useState(false);
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (videoId) {
+      fetchVideo();
+      fetchMessages();
+    }
+  }, [videoId]);
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages]);
+
+  async function fetchVideo() {
+    const res = await fetch('/api/videos');
+    const data = await res.json();
+    const found = data.videos?.find((v: Video) => v.video_id === videoId);
+    setVideo(found || null);
+  }
+
+  async function fetchMessages() {
+    const res = await fetch(`/api/chat?video_id=${videoId}`);
+    const data = await res.json();
+    setMessages(data.messages || []);
+  }
+
+  async function handleSend(e: React.FormEvent) {
+    e.preventDefault();
+    if (!input.trim() || sending) return;
+
+    const userMessage = input.trim();
+    setInput('');
+    setSending(true);
+
+    // Optimistic UI update for user message
+    const tempUserMsg: ParsedMessage = {
+      id: `temp-${Date.now()}`,
+      video_id: videoId,
+      role: 'user',
+      content: userMessage,
+      created_at: new Date().toISOString(),
+    };
+    setMessages((prev) => [...prev, tempUserMsg]);
+
+    try {
+      const res = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ video_id: videoId, message: userMessage }),
+      });
+
+      const data = await res.json();
+
+      if (res.ok && data.response) {
+        const assistantMsg: ParsedMessage = {
+          id: `temp-${Date.now()}-assistant`,
+          video_id: videoId,
+          role: 'assistant',
+          content: JSON.stringify(data.response),
+          parsed_content: data.response,
+          created_at: new Date().toISOString(),
+        };
+        setMessages((prev) => [...prev, assistantMsg]);
+      }
+    } catch (error) {
+      console.error('Failed to send message:', error);
+    }
+
+    setSending(false);
+  }
+
+  async function clearChat() {
+    if (!confirm('Clear all chat history for this video?')) return;
+    await fetch(`/api/chat?video_id=${videoId}`, { method: 'DELETE' });
+    setMessages([]);
+  }
+
+  function renderCitations(citations: Citation[]) {
+    if (!citations || citations.length === 0) return null;
+
+    return (
+      <div className="mt-3 pt-3 border-t border-stone-700">
+        <p className="text-xs text-stone-500 mb-2">Sources:</p>
+        <div className="space-y-2">
+          {citations.map((c, i) => (
+            <a
+              key={i}
+              href={`https://www.youtube.com/watch?v=${videoId}&t=${c.start_seconds}s`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="block text-xs bg-stone-700/50 rounded p-2 hover:bg-stone-700 transition-colors"
+            >
+              <span className="text-amber-400">
+                [{formatTimestamp(c.start_seconds)} - {formatTimestamp(c.end_seconds)}]
+              </span>
+              <span className="text-stone-400 ml-2">&quot;{c.quote}&quot;</span>
+            </a>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <main className="min-h-screen bg-stone-950 text-stone-100 flex flex-col">
+      {/* Header */}
+      <header className="border-b border-stone-800 px-6 py-4 flex-shrink-0">
+        <div className="max-w-4xl mx-auto flex items-center gap-4">
+          <Link
+            href="/"
+            className="text-stone-500 hover:text-stone-300 transition-colors"
+          >
+            ← Back
+          </Link>
+          <h1 className="text-lg font-medium text-stone-100 truncate flex-1">
+            {video?.title || 'Loading...'}
+          </h1>
+          <button
+            onClick={clearChat}
+            className="text-xs text-stone-500 hover:text-red-400 transition-colors"
+          >
+            Clear chat
+          </button>
+        </div>
+      </header>
+
+      {/* Chat Container */}
+      <div className="flex-1 flex flex-col max-w-4xl mx-auto w-full">
+        {/* Trust Statement */}
+        <div className="px-6 py-3 border-b border-stone-800/50">
+          <p className="text-xs text-stone-500 text-center">
+            Answers are generated strictly from this video&apos;s transcript. All claims are cited.
+          </p>
+        </div>
+
+        {/* Messages */}
+        <div className="flex-1 overflow-y-auto px-6 py-6 space-y-6">
+          {messages.length === 0 && (
+            <div className="text-center text-stone-600 py-10">
+              <p className="mb-2">No messages yet</p>
+              <p className="text-sm">Ask a question about the video...</p>
+            </div>
+          )}
+
+          {messages.map((msg) => (
+            <div
+              key={msg.id}
+              className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+            >
+              <div
+                className={`max-w-[85%] rounded-2xl px-4 py-3 ${
+                  msg.role === 'user'
+                    ? 'bg-amber-500 text-stone-950'
+                    : 'bg-stone-800 text-stone-100'
+                }`}
+              >
+                {msg.role === 'assistant' && msg.parsed_content ? (
+                  <>
+                    <p className="whitespace-pre-wrap">{msg.parsed_content.answer}</p>
+                    {renderCitations(msg.parsed_content.citations)}
+                  </>
+                ) : (
+                  <p className="whitespace-pre-wrap">{msg.content}</p>
+                )}
+              </div>
+            </div>
+          ))}
+
+          {sending && (
+            <div className="flex justify-start">
+              <div className="bg-stone-800 text-stone-400 rounded-2xl px-4 py-3">
+                Thinking...
+              </div>
+            </div>
+          )}
+
+          <div ref={messagesEndRef} />
+        </div>
+
+        {/* Input */}
+        <form
+          onSubmit={handleSend}
+          className="p-4 border-t border-stone-800 flex-shrink-0"
+        >
+          <div className="flex gap-3">
+            <input
+              type="text"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="Ask about the video..."
+              className="flex-1 bg-stone-900 border border-stone-700 rounded-xl px-4 py-3 text-stone-100 placeholder:text-stone-500 focus:outline-none focus:ring-2 focus:ring-amber-500/50 focus:border-amber-500"
+            />
+            <button
+              type="submit"
+              disabled={sending || !input.trim()}
+              className="px-5 py-3 bg-amber-500 text-stone-950 font-medium rounded-xl hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            >
+              Send
+            </button>
+          </div>
+        </form>
+      </div>
+    </main>
+  );
+}
