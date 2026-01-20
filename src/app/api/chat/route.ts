@@ -16,6 +16,7 @@ interface RetrievedChunk {
   end_seconds: number;
   start_ts: string;
   end_ts: string;
+  score: number;
 }
 
 export async function POST(req: NextRequest) {
@@ -42,6 +43,11 @@ export async function POST(req: NextRequest) {
       includeMetadata: true,
     });
 
+    // Calculate retrieval metrics
+    const scores = results.matches?.map((m) => m.score || 0) || [];
+    const avgScore = scores.length > 0 ? scores.reduce((a, b) => a + b, 0) / scores.length : 0;
+    const topScore = scores.length > 0 ? Math.max(...scores) : 0;
+
     // 3. HARD RULE: If 0 chunks retrieved, REFUSE
     if (!results.matches || results.matches.length === 0) {
       const refusalResponse: AssistantResponse = {
@@ -49,13 +55,28 @@ export async function POST(req: NextRequest) {
         citations: [],
       };
 
-      await supabase.from('chat_messages').insert([
+      // Save messages
+      const { data: savedMsg } = await supabase.from('chat_messages').insert([
         { video_id, role: 'user', content: message },
         { video_id, role: 'assistant', content: JSON.stringify(refusalResponse) },
-      ]);
+      ]).select();
+
+      // Log analytics
+      await supabase.from('query_analytics').insert({
+        video_id,
+        query: message,
+        chunks_retrieved: 0,
+        avg_similarity_score: 0,
+        top_similarity_score: 0,
+        is_refusal: true,
+        citation_count: 0,
+        response_length: refusalResponse.answer.length,
+        prompt_version: PROMPT_VERSION,
+      });
 
       return NextResponse.json({
         response: refusalResponse,
+        message_id: savedMsg?.[1]?.id,
         prompt_version: PROMPT_VERSION,
       });
     }
@@ -75,19 +96,20 @@ export async function POST(req: NextRequest) {
         end_seconds: meta.end_seconds,
         start_ts: meta.start_ts,
         end_ts: meta.end_ts,
+        score: match.score || 0,
       };
     });
 
     const context = retrievedChunks
-      .map((c, i) => `[CHUNK ${i}] [${c.start_ts} - ${c.end_ts}]:\n${c.text}`)
-      .join('\n\n---\n\n');
+      .map((c, idx) => `[Chunk ${idx}] [${c.start_ts} - ${c.end_ts}]: ${c.text}`)
+      .join('\n\n');
 
     // 5. Build messages array
     const messages: { role: 'system' | 'user' | 'assistant'; content: string }[] = [
       { role: 'system', content: SYSTEM_PROMPT },
     ];
 
-    // Add history (parse stored JSON responses for assistant messages)
+    // Add history
     if (history) {
       for (const m of history) {
         if (m.role === 'assistant') {
@@ -103,10 +125,9 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Add current query with context
     messages.push({
       role: 'user',
-      content: `TRANSCRIPT EXCERPTS:\n${context}\n\nQUESTION: ${message}`,
+      content: `TRANSCRIPT EXCERPTS (${retrievedChunks.length} chunks, valid indices: 0-${retrievedChunks.length - 1}):\n${context}\n\nQUESTION: ${message}`,
     });
 
     // 6. Generate response
@@ -122,28 +143,46 @@ export async function POST(req: NextRequest) {
 
     // 7. Parse and validate response
     let response: AssistantResponse;
+    let isRefusal = false;
+
     try {
-      const parsed = parseResponse(rawOutput);
-      response = validateAndEnrichResponse(parsed, retrievedChunks);
+      response = parseResponse(rawOutput);
+      response = validateAndEnrichResponse(response, retrievedChunks);
+      isRefusal = response.answer.toLowerCase().includes('cannot answer') ||
+                  response.answer.toLowerCase().includes('does not contain');
     } catch (validationError) {
       console.error('[Chat] Validation failed:', validationError);
-
-      // Force a refusal if validation fails
       response = {
         answer: 'I cannot provide a properly cited answer for this question based on the transcript.',
         citations: [],
       };
+      isRefusal = true;
     }
 
-    // 8. Save messages to database
-    await supabase.from('chat_messages').insert([
+    // 8. Save messages
+    const { data: savedMsg } = await supabase.from('chat_messages').insert([
       { video_id, role: 'user', content: message },
       { video_id, role: 'assistant', content: JSON.stringify(response) },
-    ]);
+    ]).select();
+
+    // 9. Log analytics
+    await supabase.from('query_analytics').insert({
+      video_id,
+      query: message,
+      chunks_retrieved: retrievedChunks.length,
+      avg_similarity_score: avgScore,
+      top_similarity_score: topScore,
+      is_refusal: isRefusal,
+      citation_count: response.citations.length,
+      response_length: response.answer.length,
+      prompt_version: PROMPT_VERSION,
+    });
 
     return NextResponse.json({
       response,
+      message_id: savedMsg?.[1]?.id,
       prompt_version: PROMPT_VERSION,
+      debug: { avg_score: avgScore, top_score: topScore },
     });
   } catch (error) {
     console.error('[Chat] Error:', error);
@@ -170,7 +209,6 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
-  // Parse assistant messages from JSON
   const messages = data?.map((m) => {
     if (m.role === 'assistant') {
       try {

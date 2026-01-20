@@ -16,6 +16,7 @@ interface ParsedMessage {
     citations: Citation[];
   };
   created_at: string;
+  feedback?: 'positive' | 'negative' | null;
 }
 
 function formatTimestamp(seconds: number): string {
@@ -30,6 +31,7 @@ export default function VideoPage() {
   const [messages, setMessages] = useState<ParsedMessage[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [feedbackGiven, setFeedbackGiven] = useState<Record<string, 'positive' | 'negative'>>({});
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -64,7 +66,6 @@ export default function VideoPage() {
     setInput('');
     setSending(true);
 
-    // Optimistic UI update for user message
     const tempUserMsg: ParsedMessage = {
       id: `temp-${Date.now()}`,
       video_id: videoId,
@@ -85,7 +86,7 @@ export default function VideoPage() {
 
       if (res.ok && data.response) {
         const assistantMsg: ParsedMessage = {
-          id: `temp-${Date.now()}-assistant`,
+          id: data.message_id || `temp-${Date.now()}-assistant`,
           video_id: videoId,
           role: 'assistant',
           content: JSON.stringify(data.response),
@@ -101,10 +102,27 @@ export default function VideoPage() {
     setSending(false);
   }
 
+  async function handleFeedback(messageId: string, feedback: 'positive' | 'negative') {
+    if (feedbackGiven[messageId]) return;
+
+    setFeedbackGiven((prev) => ({ ...prev, [messageId]: feedback }));
+
+    try {
+      await fetch('/api/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message_id: messageId, feedback }),
+      });
+    } catch (error) {
+      console.error('Failed to submit feedback:', error);
+    }
+  }
+
   async function clearChat() {
     if (!confirm('Clear all chat history for this video?')) return;
     await fetch(`/api/chat?video_id=${videoId}`, { method: 'DELETE' });
     setMessages([]);
+    setFeedbackGiven({});
   }
 
   function renderCitations(citations: Citation[]) {
@@ -123,7 +141,7 @@ export default function VideoPage() {
               className="block text-xs bg-stone-700/50 rounded p-2 hover:bg-stone-700 transition-colors"
             >
               <span className="text-amber-400">
-                [{formatTimestamp(c.start_seconds)} - {formatTimestamp(c.end_seconds)}]
+                [{formatTimestamp(c.start_seconds ?? 0)} - {formatTimestamp(c.end_seconds ?? 0)}]
               </span>
               <span className="text-stone-400 ml-2">&quot;{c.quote}&quot;</span>
             </a>
@@ -133,9 +151,43 @@ export default function VideoPage() {
     );
   }
 
+  function renderFeedbackButtons(messageId: string) {
+    const given = feedbackGiven[messageId];
+
+    return (
+      <div className="flex gap-2 mt-2 pt-2 border-t border-stone-700/50">
+        <button
+          onClick={() => handleFeedback(messageId, 'positive')}
+          disabled={!!given}
+          className={`text-xs px-2 py-1 rounded transition-colors ${
+            given === 'positive'
+              ? 'bg-green-500/20 text-green-400'
+              : given
+                ? 'text-stone-600 cursor-not-allowed'
+                : 'text-stone-500 hover:text-green-400 hover:bg-green-500/10'
+          }`}
+        >
+          👍 {given === 'positive' ? 'Thanks!' : 'Helpful'}
+        </button>
+        <button
+          onClick={() => handleFeedback(messageId, 'negative')}
+          disabled={!!given}
+          className={`text-xs px-2 py-1 rounded transition-colors ${
+            given === 'negative'
+              ? 'bg-red-500/20 text-red-400'
+              : given
+                ? 'text-stone-600 cursor-not-allowed'
+                : 'text-stone-500 hover:text-red-400 hover:bg-red-500/10'
+          }`}
+        >
+          👎 {given === 'negative' ? 'Noted' : 'Not helpful'}
+        </button>
+      </div>
+    );
+  }
+
   return (
     <main className="min-h-screen bg-stone-950 text-stone-100 flex flex-col">
-      {/* Header */}
       <header className="border-b border-stone-800 px-6 py-4 flex-shrink-0">
         <div className="max-w-4xl mx-auto flex items-center gap-4">
           <Link
@@ -156,16 +208,13 @@ export default function VideoPage() {
         </div>
       </header>
 
-      {/* Chat Container */}
       <div className="flex-1 flex flex-col max-w-4xl mx-auto w-full">
-        {/* Trust Statement */}
         <div className="px-6 py-3 border-b border-stone-800/50">
           <p className="text-xs text-stone-500 text-center">
             Answers are generated strictly from this video&apos;s transcript. All claims are cited.
           </p>
         </div>
 
-        {/* Messages */}
         <div className="flex-1 overflow-y-auto px-6 py-6 space-y-6">
           {messages.length === 0 && (
             <div className="text-center text-stone-600 py-10">
@@ -190,6 +239,7 @@ export default function VideoPage() {
                   <>
                     <p className="whitespace-pre-wrap">{msg.parsed_content.answer}</p>
                     {renderCitations(msg.parsed_content.citations)}
+                    {renderFeedbackButtons(msg.id)}
                   </>
                 ) : (
                   <p className="whitespace-pre-wrap">{msg.content}</p>
@@ -209,7 +259,6 @@ export default function VideoPage() {
           <div ref={messagesEndRef} />
         </div>
 
-        {/* Input */}
         <form
           onSubmit={handleSend}
           className="p-4 border-t border-stone-800 flex-shrink-0"
