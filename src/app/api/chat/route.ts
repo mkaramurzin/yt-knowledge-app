@@ -4,6 +4,7 @@ import { getIndex } from '@/lib/pinecone';
 import { openai, generateEmbedding } from '@/lib/openai';
 import {
   SYSTEM_PROMPT,
+  EXPLORE_PROMPT,
   PROMPT_VERSION,
   parseResponse,
   validateAndEnrichResponse,
@@ -21,10 +22,15 @@ interface RetrievedChunk {
 
 export async function POST(req: NextRequest) {
   try {
-    const { video_id, message } = await req.json();
+    const { video_id, message, mode = 'rag' } = await req.json();
 
     if (!video_id || !message) {
       return NextResponse.json({ error: 'Missing video_id or message' }, { status: 400 });
+    }
+
+    // EXPLORE MODE: Open-ended conversation using chat history as context
+    if (mode === 'explore') {
+      return handleExploreMode(video_id, message);
     }
 
     // 1. Load chat history
@@ -189,6 +195,69 @@ export async function POST(req: NextRequest) {
     const message = error instanceof Error ? error.message : 'Chat failed';
     return NextResponse.json({ error: message }, { status: 500 });
   }
+}
+
+// EXPLORE MODE HANDLER
+async function handleExploreMode(video_id: string, message: string) {
+  // Load full chat history as context
+  const { data: history } = await supabase
+    .from('chat_messages')
+    .select('role, content')
+    .eq('video_id', video_id)
+    .order('created_at', { ascending: true });
+
+  // Build conversation context from history
+  const messages: { role: 'system' | 'user' | 'assistant'; content: string }[] = [
+    { role: 'system', content: EXPLORE_PROMPT },
+  ];
+
+  // Add history - extract just the answer text for cleaner context
+  if (history) {
+    for (const m of history) {
+      if (m.role === 'assistant') {
+        try {
+          const parsed = JSON.parse(m.content) as AssistantResponse;
+          messages.push({ role: 'assistant', content: parsed.answer });
+        } catch {
+          messages.push({ role: 'assistant', content: m.content });
+        }
+      } else {
+        messages.push({ role: 'user', content: m.content });
+      }
+    }
+  }
+
+  messages.push({ role: 'user', content: message });
+
+  // Generate response
+  const completion = await openai.chat.completions.create({
+    model: 'gpt-4o-mini',
+    messages,
+    temperature: 0.7, // More creative for exploration
+    max_tokens: 2000,
+    response_format: { type: 'json_object' },
+  });
+
+  const rawOutput = completion.choices[0].message.content || '';
+
+  let response: { answer: string; from_video: boolean };
+  try {
+    response = JSON.parse(rawOutput);
+  } catch {
+    response = { answer: rawOutput, from_video: false };
+  }
+
+  // Save messages (store in same format for consistency)
+  const { data: savedMsg } = await supabase.from('chat_messages').insert([
+    { video_id, role: 'user', content: message },
+    { video_id, role: 'assistant', content: JSON.stringify({ answer: response.answer, citations: [] }) },
+  ]).select();
+
+  return NextResponse.json({
+    response: { answer: response.answer, citations: [], from_video: response.from_video },
+    message_id: savedMsg?.[1]?.id,
+    mode: 'explore',
+  });
 }
 
 // GET - Load chat history

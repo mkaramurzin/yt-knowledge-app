@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   video_id TEXT NOT NULL REFERENCES videos(video_id) ON DELETE CASCADE,
   role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
   content TEXT NOT NULL,
+  feedback TEXT CHECK (feedback IN ('positive', 'negative')),
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 

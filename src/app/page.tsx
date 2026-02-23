@@ -106,8 +106,8 @@ export default function Dashboard() {
             <p className="text-stone-500 mb-2">No videos yet</p>
             <p className="text-stone-600 text-sm">
               Paste a YouTube URL above to create your first knowledge space
-            </p>
-          </div>
+          </p>
+        </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
             {videos.map((video) => (
@@ -142,7 +142,7 @@ export default function Dashboard() {
             ))}
           </div>
         )}
-      </div>
-    </main>
+        </div>
+      </main>
   );
 }

@@ -32,6 +32,7 @@ export default function VideoPage() {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [feedbackGiven, setFeedbackGiven] = useState<Record<string, 'positive' | 'negative'>>({});
+  const [mode, setMode] = useState<'rag' | 'explore'>('rag');
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -55,7 +56,17 @@ export default function VideoPage() {
   async function fetchMessages() {
     const res = await fetch(`/api/chat?video_id=${videoId}`);
     const data = await res.json();
-    setMessages(data.messages || []);
+    const msgs = data.messages || [];
+    setMessages(msgs);
+    
+    // Restore feedback state from fetched messages
+    const existingFeedback: Record<string, 'positive' | 'negative'> = {};
+    for (const msg of msgs) {
+      if (msg.feedback) {
+        existingFeedback[msg.id] = msg.feedback;
+      }
+    }
+    setFeedbackGiven(existingFeedback);
   }
 
   async function handleSend(e: React.FormEvent) {
@@ -79,7 +90,7 @@ export default function VideoPage() {
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ video_id: videoId, message: userMessage }),
+        body: JSON.stringify({ video_id: videoId, message: userMessage, mode }),
       });
 
       const data = await res.json();
@@ -210,9 +221,33 @@ export default function VideoPage() {
 
       <div className="flex-1 flex flex-col max-w-4xl mx-auto w-full">
         <div className="px-6 py-3 border-b border-stone-800/50">
-          <p className="text-xs text-stone-500 text-center">
-            Answers are generated strictly from this video&apos;s transcript. All claims are cited.
-          </p>
+          {mode === 'rag' ? (
+            <div className="flex items-center justify-between">
+              <p className="text-xs text-stone-500">
+                🎯 <span className="text-amber-400/80">RAG Mode</span> — Answers strictly from transcript. All claims cited.
+              </p>
+              {messages.length >= 2 && (
+                <button
+                  onClick={() => setMode('explore')}
+                  className="text-xs px-3 py-1 rounded-full bg-indigo-500/20 text-indigo-400 hover:bg-indigo-500/30 transition-colors"
+                >
+                  🚀 Explore Further
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="flex items-center justify-between">
+              <p className="text-xs text-stone-500">
+                🌌 <span className="text-indigo-400">Explore Mode</span> — Open discussion. Using conversation as context.
+              </p>
+              <button
+                onClick={() => setMode('rag')}
+                className="text-xs px-3 py-1 rounded-full bg-amber-500/20 text-amber-400 hover:bg-amber-500/30 transition-colors"
+              >
+                🎯 Back to RAG
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex-1 overflow-y-auto px-6 py-6 space-y-6">
@@ -268,13 +303,21 @@ export default function VideoPage() {
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="Ask about the video..."
-              className="flex-1 bg-stone-900 border border-stone-700 rounded-xl px-4 py-3 text-stone-100 placeholder:text-stone-500 focus:outline-none focus:ring-2 focus:ring-amber-500/50 focus:border-amber-500"
+              placeholder={mode === 'rag' ? 'Ask about the video...' : 'Explore any related topic...'}
+              className={`flex-1 bg-stone-900 border rounded-xl px-4 py-3 text-stone-100 placeholder:text-stone-500 focus:outline-none focus:ring-2 transition-colors ${
+                mode === 'rag'
+                  ? 'border-stone-700 focus:ring-amber-500/50 focus:border-amber-500'
+                  : 'border-indigo-500/30 focus:ring-indigo-500/50 focus:border-indigo-500'
+              }`}
             />
             <button
               type="submit"
               disabled={sending || !input.trim()}
-              className="px-5 py-3 bg-amber-500 text-stone-950 font-medium rounded-xl hover:bg-amber-400 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+              className={`px-5 py-3 font-medium rounded-xl disabled:opacity-50 disabled:cursor-not-allowed transition-colors ${
+                mode === 'rag'
+                  ? 'bg-amber-500 text-stone-950 hover:bg-amber-400'
+                  : 'bg-indigo-500 text-white hover:bg-indigo-400'
+              }`}
             >
               Send
             </button>
