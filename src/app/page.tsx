@@ -65,9 +65,17 @@ export default function Dashboard() {
           <h1 className="text-xl font-semibold tracking-tight text-amber-400">
             Knowledge Base
           </h1>
-          <span className="text-xs text-stone-500">
-            {videos.length} video{videos.length !== 1 ? 's' : ''} indexed
-          </span>
+          <div className="flex items-center gap-4">
+            <Link
+              href="/council"
+              className="text-xs px-3 py-1.5 rounded-full bg-violet-500/15 text-violet-400 hover:bg-violet-500/25 transition-colors"
+            >
+              Council
+            </Link>
+            <span className="text-xs text-stone-500">
+              {videos.length} video{videos.length !== 1 ? 's' : ''} indexed
+            </span>
+          </div>
         </div>
       </header>
 

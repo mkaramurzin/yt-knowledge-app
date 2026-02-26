@@ -32,3 +32,19 @@ export interface VideoOutline {
   end_seconds: number;
   created_at: string;
 }
+
+export interface Member {
+  id: string;
+  name: string;
+  weight: number;
+  muted: boolean;
+  created_at: string;
+  videos?: Video[];
+}
+
+export interface Council {
+  id: string;
+  name: string;
+  created_at: string;
+  members?: Member[];
+}

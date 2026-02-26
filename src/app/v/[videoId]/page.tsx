@@ -19,6 +19,19 @@ interface ParsedMessage {
   feedback?: 'positive' | 'negative' | null;
 }
 
+interface FactCheckResult {
+  verdict: 'supported' | 'partially_supported' | 'unsupported' | 'unverifiable';
+  explanation: string;
+  sources: { title: string; url: string }[];
+}
+
+const VERDICT_STYLES: Record<string, { bg: string; text: string; label: string }> = {
+  supported: { bg: 'bg-green-500/15', text: 'text-green-400', label: 'Supported' },
+  partially_supported: { bg: 'bg-amber-500/15', text: 'text-amber-400', label: 'Partially Supported' },
+  unsupported: { bg: 'bg-red-500/15', text: 'text-red-400', label: 'Unsupported' },
+  unverifiable: { bg: 'bg-stone-500/15', text: 'text-stone-400', label: 'Unverifiable' },
+};
+
 function formatTimestamp(seconds: number): string {
   const m = Math.floor(seconds / 60);
   const s = seconds % 60;
@@ -33,6 +46,7 @@ export default function VideoPage() {
   const [sending, setSending] = useState(false);
   const [feedbackGiven, setFeedbackGiven] = useState<Record<string, 'positive' | 'negative'>>({});
   const [mode, setMode] = useState<'rag' | 'explore'>('rag');
+  const [factChecks, setFactChecks] = useState<Record<string, FactCheckResult | 'loading'>>({});
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -134,6 +148,58 @@ export default function VideoPage() {
     await fetch(`/api/chat?video_id=${videoId}`, { method: 'DELETE' });
     setMessages([]);
     setFeedbackGiven({});
+    setFactChecks({});
+  }
+
+  async function handleFactCheck(messageId: string, answer: string) {
+    if (factChecks[messageId]) return;
+    setFactChecks((prev) => ({ ...prev, [messageId]: 'loading' }));
+    try {
+      const res = await fetch('/api/fact-check', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ answer, member_name: video?.title || 'video' }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setFactChecks((prev) => ({ ...prev, [messageId]: data }));
+      } else {
+        setFactChecks((prev) => { const next = { ...prev }; delete next[messageId]; return next; });
+      }
+    } catch {
+      setFactChecks((prev) => { const next = { ...prev }; delete next[messageId]; return next; });
+    }
+  }
+
+  function renderFactCheck(messageId: string, answer: string) {
+    const fc = factChecks[messageId];
+    if (!fc) {
+      return (
+        <button onClick={() => handleFactCheck(messageId, answer)}
+          className="text-xs px-3 py-1.5 rounded-lg bg-stone-700/50 text-stone-400 hover:text-cyan-400 hover:bg-cyan-500/10 transition-colors">
+          Fact Check
+        </button>
+      );
+    }
+    if (fc === 'loading') {
+      return <p className="text-xs text-stone-500 animate-pulse">Searching the web...</p>;
+    }
+    const style = VERDICT_STYLES[fc.verdict] || VERDICT_STYLES.unverifiable;
+    return (
+      <div className={`rounded-lg p-3 ${style.bg}`}>
+        <p className={`text-xs font-medium mb-1 ${style.text}`}>{style.label}</p>
+        <p className="text-xs text-stone-300">{fc.explanation}</p>
+        {fc.sources.length > 0 && (
+          <div className="mt-2 space-y-1">
+            {fc.sources.map((s, i) => (
+              <a key={i} href={s.url} target="_blank" rel="noopener noreferrer"
+                className="block text-xs text-stone-500 hover:text-cyan-400 truncate transition-colors">
+                {s.title}
+              </a>
+            ))}
+          </div>
+        )}
+      </div>
+    );
   }
 
   function renderCitations(citations: Citation[]) {
@@ -166,7 +232,7 @@ export default function VideoPage() {
     const given = feedbackGiven[messageId];
 
     return (
-      <div className="flex gap-2 mt-2 pt-2 border-t border-stone-700/50">
+      <div className="flex gap-2">
         <button
           onClick={() => handleFeedback(messageId, 'positive')}
           disabled={!!given}
@@ -274,7 +340,10 @@ export default function VideoPage() {
                   <>
                     <p className="whitespace-pre-wrap">{msg.parsed_content.answer}</p>
                     {renderCitations(msg.parsed_content.citations)}
-                    {renderFeedbackButtons(msg.id)}
+                    <div className="flex items-start gap-3 mt-2 pt-2 border-t border-stone-700/50">
+                      <div className="flex-1">{renderFeedbackButtons(msg.id)}</div>
+                      <div className="flex-1">{renderFactCheck(msg.id, msg.parsed_content.answer)}</div>
+                    </div>
                   </>
                 ) : (
                   <p className="whitespace-pre-wrap">{msg.content}</p>
